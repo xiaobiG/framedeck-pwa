@@ -4215,6 +4215,15 @@ summary: 专业的本地优先 PWA 媒体工作台，支持最大化播放区、
             return Boolean(getMediaKind(filename, mimeType));
         }
 
+        function isIgnoredMediaEntry(name, kind = 'file') {
+            if (name.startsWith('.')) return true;
+            const lowerName = name.toLowerCase();
+            if (kind === 'directory') {
+                return lowerName === '__macosx' || lowerName === '$recycle.bin' || lowerName === 'system volume information';
+            }
+            return lowerName === 'thumbs.db' || lowerName === 'desktop.ini';
+        }
+
         function hasReadableMediaSource(entry) {
             return Boolean(entry && !entry.deleted && (entry.sourceKind === 'drop'
                 ? entry.file && typeof entry.file.slice === 'function'
@@ -4297,10 +4306,15 @@ summary: 专业的本地优先 PWA 媒体工作台，支持最大化播放区、
 
         async function importDroppedVideos(files, skipped = 0) {
             return runSourceOperation('导入临时视频', async () => {
-                const accepted = files.filter(file => file.size > 0 && getMediaKind(file.name, file.type) === 'video');
+                const accepted = files.filter(file =>
+                    !isIgnoredMediaEntry(file.name) && file.size > 0 && getMediaKind(file.name, file.type) === 'video'
+                );
                 const rejected = skipped + files.length - accepted.length;
                 if (!accepted.length) {
-                    showToast('未找到可导入的视频文件', { error: true, detail: '请拖入 MP4、WebM、MOV 等视频文件；暂不支持文件夹和网页链接' });
+                    showToast('未找到可导入的视频文件', {
+                        error: true,
+                        detail: '请选择 MP4、WebM、MOV 等视频文件。隐藏文件、系统文件、文件夹和网页链接会被跳过。',
+                    });
                     return false;
                 }
                 const session = playlistSessions.drop;
@@ -4310,7 +4324,9 @@ summary: 专业的本地优先 PWA 媒体工作台，支持最大化播放区、
                     name: file.name, type: file.type, mediaKind: 'video', relativePath: file.name,
                 })));
                 showToast(`已加入 ${accepted.length} 个临时视频`, {
-                    detail: rejected ? `已跳过 ${rejected} 个非视频、空文件或文件夹；临时列表刷新后清空` : '临时列表刷新后清空，不修改源文件',
+                    detail: rejected
+                        ? `已跳过 ${rejected} 项（隐藏文件、系统文件、非视频、空文件或文件夹）。临时列表刷新后清空`
+                        : '临时列表刷新后清空，不修改源文件',
                 });
                 return activatePlaylist('drop', { playIndex: firstNewIndex });
             });
@@ -4425,6 +4441,7 @@ summary: 专业的本地优先 PWA 媒体工作台，支持最大化播放区、
             const files = [];
 
             for await (const entry of dirHandle.values()) {
+                if (isIgnoredMediaEntry(entry.name, entry.kind)) continue;
                 if (entry.kind === 'file') {
                     const file = await entry.getFile();
                     const mediaKind = getMediaKind(entry.name, file.type);
@@ -4594,6 +4611,7 @@ summary: 专业的本地优先 PWA 媒体工作台，支持最大化播放区、
             if (!name) return '文件名不能为空';
             if (/[\\/:*?"<>|]/.test(name)) return '文件名不能包含 / \\ : * ? " < > |';
             if (name === '.' || name === '..') return '文件名无效';
+            if (isIgnoredMediaEntry(name)) return '此名称会被媒体扫描忽略，请使用其他文件名';
             return null;
         }
 

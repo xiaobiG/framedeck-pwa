@@ -10,8 +10,10 @@ const initialSource = html.match(/let activePlaylistSource = ([^;]+);/);
 assert.ok(initialSource, 'production active playlist source');
 const playPauseAssignment = html.match(/document\.getElementById\('playPauseBtn'\)\.onclick = async \(\) => \{[^]*?^        \};/m);
 assert.ok(playPauseAssignment, 'production play/pause button handler');
+const directoryPickerAssignment = html.match(/document\.getElementById\('dirPicker'\)\.onclick = [^]*?^        \}\);/m);
+assert.ok(directoryPickerAssignment, 'production media directory picker handler');
 const names = [
-  'getExtension', 'getMediaKind', 'isMediaFile', 'hasReadableMediaSource', 'getEntryFile',
+  'getExtension', 'getMediaKind', 'isMediaFile', 'isIgnoredMediaEntry', 'hasReadableMediaSource', 'getEntryFile',
   'cancelPendingPlaylistClick', 'rememberPlaylistSession', 'syncPlaylistSourceUI',
   'activatePlaylist', 'switchPlaylistSource', 'importDroppedVideos', 'removeDroppedEntry',
   'clearDroppedPlaylist', 'collectDroppedVideoFiles', 'handleVideoDrop', 'initVideoDrop',
@@ -19,6 +21,8 @@ const names = [
   'captureCurrentPlaybackState', 'restoreCurrentPlaybackState', 'teardownMediaElement',
   'restoreMediaArea', 'renderMediaElement', 'playMedia', 'getNextIndex', 'updateControls',
   'renderPlaylist', 'renamePlaylistEntry', 'renamePlaylistEntryUnlocked',
+  'normalizeRenameInput', 'validateRenameTarget',
+  'init', 'loadSavedDirs', 'handlesMatch', 'addToSavedDirs', 'renderDirList',
   'copyEntryToTargetDir', 'copyEntryToTargetDirUnlocked', 'deleteSourceEntry',
   'enqueueClipJob', 'prepareClipExport', 'enqueueQuickClipExport', 'validateClipRange', 'getMediaFiles',
 ];
@@ -44,8 +48,25 @@ function video(name = 'movie.mp4', type = 'video/mp4', size = 1024) {
   };
 }
 
+function directoryHandle(name, entries) {
+  return { kind: 'directory', name, async *values() { yield* entries; } };
+}
+
+function fileHandle(file) {
+  return { kind: 'file', name: file.name, async getFile() { return file; } };
+}
+
+function unreadableEntry(kind, name) {
+  return {
+    kind, name,
+    async getFile() { assert.fail(`must not read ${name}`); },
+    async *values() { assert.fail(`must not enumerate ${name}`); },
+  };
+}
+
 function fixture() {
   const nodes = new Map(), events = new Map(), toasts = [], urls = [], revoked = [], calls = [];
+  const stored = new Map();
   class Element {
     constructor(tag = 'div') {
       this.tagName = tag.toUpperCase(); this.children = []; this.style = {}; this.attrs = {};
@@ -85,6 +106,14 @@ function fixture() {
   };
   const c = vm.createContext({
     document, console, setTimeout, clearTimeout,
+    MEDIA_DIRS_KEY: 'mediaDirsV2', LAST_USED_DIR_ID_KEY: 'lastUsedDirId',
+    idbKeyval: {
+      async get(key) { return stored.get(key); },
+      async set(key, value) { stored.set(key, value); },
+    },
+    async getTargetDir() { return null; },
+    async clearTargetDirCache() {},
+    applySidebarVisibility() {},
     window: {
       addEventListener(name, fn) { events.set(name, fn); },
       confirm() { calls.push('confirm'); throw new Error('unexpected filesystem confirmation'); },
@@ -111,8 +140,8 @@ function fixture() {
     verifyPermission() { calls.push('permission'); throw new Error('unexpected disk permission'); },
     ensureTargetDir() { calls.push('target'); throw new Error('unexpected target picker'); },
   });
-  vm.runInContext(source, c);
-  return { c, document, events, toasts, urls, revoked, calls };
+  vm.runInContext(`${source}\n${directoryPickerAssignment[0]}`, c);
+  return { c, document, events, toasts, urls, revoked, calls, stored };
 }
 
 async function directory(f) {
@@ -159,6 +188,119 @@ test('directory scanning marks directory entries and retains nested parent handl
   assert.equal(entries.length, 1); assert.equal(entries[0].sourceKind, 'directory');
   assert.equal(entries[0].fileHandle, handle); assert.equal(entries[0].parentDirHandle, nested);
   assert.equal(entries[0].relativePath, 'nested/movie.mp4');
+});
+
+test('directory scanning skips hidden and system files before getFile and preserves normal media detection', async () => {
+  const { c } = fixture();
+  const root = directoryHandle('Media', [
+    unreadableEntry('file', '._clip.mp4'),
+    unreadableEntry('file', '.private.mov'),
+    unreadableEntry('file', '.DS_Store'),
+    unreadableEntry('file', 'tHuMbS.dB'),
+    unreadableEntry('file', 'DESKTOP.INI'),
+    fileHandle(video('clip.final.MP4', '')),
+    fileHandle(video('Thumbs.db.mp4', '')),
+    fileHandle(video('$budget.mp4')),
+    fileHandle(video('audio-without-extension', 'audio/ogg')),
+    fileHandle(video('cover.png', '')),
+    fileHandle(video('notes.txt', 'text/plain')),
+  ]);
+  const actual = await c.getMediaFiles(root);
+  assert.deepEqual(Array.from(actual, entry => [entry.relativePath, entry.mediaKind]), [
+    ['clip.final.MP4', 'video'], ['Thumbs.db.mp4', 'video'], ['$budget.mp4', 'video'],
+    ['audio-without-extension', 'audio'], ['cover.png', 'image'],
+  ]);
+});
+
+test('directory scanning prunes hidden and system subtrees at every depth', async () => {
+  const { c } = fixture();
+  const visible = fileHandle(video('clip.mp4'));
+  const root = directoryHandle('Media', [
+    unreadableEntry('directory', '.private'),
+    unreadableEntry('directory', '.Trashes'),
+    unreadableEntry('directory', '$RECYCLE.BIN'),
+    directoryHandle('Project.v2', [
+      unreadableEntry('directory', '.cache'),
+      unreadableEntry('directory', '__mAcOsX'),
+      unreadableEntry('directory', 'SYSTEM VOLUME INFORMATION'),
+      directoryHandle('__MACOSX footage', [visible]),
+      directoryHandle('Desktop.ini', [fileHandle(video('still-visible.mp4'))]),
+    ]),
+  ]);
+  const actual = await c.getMediaFiles(root);
+  assert.deepEqual(Array.from(actual, entry => entry.relativePath), [
+    'Project.v2/__MACOSX footage/clip.mp4', 'Project.v2/Desktop.ini/still-visible.mp4',
+  ]);
+  assert.equal(actual[0].fileHandle, visible);
+  assert.equal(actual[0].parentDirHandle.name, '__MACOSX footage');
+});
+
+test('directory scanning still reports failures reading ordinary entries', async () => {
+  const { c } = fixture();
+  const failure = new Error('regular file unavailable');
+  const root = directoryHandle('Media', [
+    unreadableEntry('file', '._unavailable.mp4'),
+    { kind: 'file', name: 'clip.mp4', async getFile() { throw failure; } },
+  ]);
+  await assert.rejects(c.getMediaFiles(root), error => error === failure);
+});
+
+for (const action of ['picker', 'saved directory', 'startup restore']) {
+  test(`${action} opens an explicitly selected hidden root and filters its descendants`, async () => {
+    const { c, document, stored } = fixture();
+    const root = directoryHandle('.selected-root', [
+      unreadableEntry('file', '._clip.mp4'),
+      directoryHandle('Project.v2', [
+        unreadableEntry('directory', '__MACOSX'),
+        fileHandle(video('clip.mp4')),
+      ]),
+    ]);
+    c.verifyPermission = async (handle, readWrite) => {
+      assert.equal(handle, root);
+      assert.equal(readWrite, undefined);
+      return true;
+    };
+    if (action === 'picker') {
+      c.window.showDirectoryPicker = async () => root;
+      await document.getElementById('dirPicker').onclick();
+    } else {
+      const saved = [{ id: 'saved', name: root.name, handle: root }];
+      stored.set(c.MEDIA_DIRS_KEY, saved);
+      if (action === 'saved directory') {
+        await c.renderDirList(saved);
+        await document.getElementById('dirList').children[0].children[0].onclick();
+      } else {
+        stored.set(c.LAST_USED_DIR_ID_KEY, saved[0].id);
+        await c.init();
+      }
+    }
+    assert.deepEqual(Array.from(c.playlist, entry => entry.relativePath), ['Project.v2/clip.mp4']);
+    assert.equal(c.dirHandle, root);
+    assert.equal(c.currentIndex, 0);
+    const saved = stored.get(c.MEDIA_DIRS_KEY);
+    assert.equal(saved[0].handle, root);
+    assert.equal(stored.get(c.LAST_USED_DIR_ID_KEY), saved[0].id);
+    assert.equal(document.getElementById('currentMedia').textContent, 'clip.mp4');
+  });
+}
+
+test('opening an ignored-only directory clears the previous preview and shows the directory empty state', async () => {
+  const f = fixture();
+  const { c, document } = f;
+  await directory(f);
+  const root = directoryHandle('Empty media', [
+    unreadableEntry('file', '._clip.mp4'),
+    unreadableEntry('directory', '__MACOSX'),
+  ]);
+  c.window.showDirectoryPicker = async () => root;
+  c.verifyPermission = async () => true;
+  await document.getElementById('dirPicker').onclick();
+  assert.equal(c.dirHandle, root);
+  assert.equal(c.playlist.length, 0);
+  assert.equal(c.currentIndex, -1);
+  assert.equal(c.mediaElement, null);
+  assert.equal(f.revoked.length, 1);
+  assert.equal(document.getElementById('#mediaEmptyState h1').textContent, '当前目录没有媒体文件');
 });
 
 test('directory and drop retain independent entries, modes, roots, selection and paused/playing resume state', async () => {
@@ -261,6 +403,62 @@ test('invalid, empty, image, audio and link-only imports never switch the active
   assert.equal(c.activePlaylistSource, 'directory'); assert.equal(c.playlist[0], disk.entry);
   assert.equal(c.mediaElement, before); assert.equal(c.playlistSessions.drop.entries.length, 0);
   assert.equal(await c.handleVideoDrop({ dataTransfer: { types: ['text/uri-list'] }, preventDefault() { throw new Error('must leave webpage links alone'); } }), false);
+});
+
+test('an ignored-only drop keeps the active directory and explains why no videos were added', async () => {
+  const f = fixture();
+  const { c } = f;
+  const { entry } = await directory(f);
+  const previousMedia = c.mediaElement;
+  const files = [video('._clip.mp4'), video('.private.mov'), video('ThUmBs.DB')];
+  assert.equal(await c.handleVideoDrop({ dataTransfer: { types: ['Files'], files }, preventDefault() {} }), false);
+  assert.equal(c.activePlaylistSource, 'directory');
+  assert.equal(c.playlist[0], entry);
+  assert.equal(c.mediaElement, previousMedia);
+  assert.equal(c.playlistSessions.drop.entries.length, 0);
+  assert.match(f.toasts.at(-1).options.detail, /隐藏文件、系统文件/);
+});
+
+test('the file chooser applies the same ignore rule and counts rejected items once', async () => {
+  const { c, document, toasts, urls } = fixture();
+  c.initVideoDrop();
+  const input = document.getElementById('dropVideoInput');
+  const first = video('Thumbs.db.mp4', '');
+  const second = video('$budget.mp4');
+  input.files = [video('._clip.mp4'), first, video('desktop.ini'), video('empty.mp4', 'video/mp4', 0), second];
+  input.onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, '');
+  assert.equal(c.activePlaylistSource, 'drop');
+  assert.deepEqual(Array.from(c.playlist, entry => entry.file), [first, second]);
+  assert.deepEqual(urls, [first]);
+  assert.match(toasts.at(-1).options.detail, /已跳过 3 项/);
+});
+
+test('rename rejects names that would disappear from a rescan before requesting disk permission', async () => {
+  const f = fixture();
+  const { c, calls, toasts } = f;
+  const { entry } = await directory(f);
+  entry.parentDirHandle = {
+    getFileHandle() { assert.fail('rejected names must not open an output file'); },
+    removeEntry() { assert.fail('rejected names must not remove the original file'); },
+  };
+  const originalPath = entry.relativePath;
+  const originalHandle = entry.fileHandle;
+  const previousMedia = c.mediaElement;
+  for (const name of [' .private.mp4 ', '._directory.mp4', '.private', 'ThUmBs.DB', 'DESKTOP.INI']) {
+    assert.equal(await c.renamePlaylistEntry(0, name), false, name);
+    assert.match(toasts.at(-1).message, /媒体扫描忽略/);
+  }
+  for (const name of ['renamed.final.mp4', '$budget.mp4', 'Desktop.ini.mp4', '__MACOSX.mp4']) {
+    assert.equal(c.validateRenameTarget(name), null, name);
+  }
+  assert.equal(calls.includes('permission'), false);
+  assert.equal(c.playlist[0], entry);
+  assert.equal(entry.name, 'directory.mp4');
+  assert.equal(entry.relativePath, originalPath);
+  assert.equal(entry.fileHandle, originalHandle);
+  assert.equal(c.mediaElement, previousMedia);
 });
 
 test('remove and clear are memory-only and retain queued File references', async () => {
@@ -401,16 +599,20 @@ test('pending source operations block import, switch, remove, clear and synchron
   gate.resolve(true); assert.equal(await pending, true); assert.equal(c.sourceOperation, null);
 });
 
-test('drop collection snapshots File synchronously, skips directories and filters nonvideo during import', async () => {
+test('drop snapshots File synchronously and counts directories, nonvideo and ignored names', async () => {
   const f = fixture(), { c } = f, file = video(), nonvideo = video('notes.txt', 'text/plain');
   let accessible = true, gets = 0, prevented = 0;
   const item = value => ({ kind: 'file', getAsFile() { assert.equal(accessible, true); gets++; return value; } });
-  const transfer = { types: ['Files'], items: [item(file), item(nonvideo), { kind: 'file', webkitGetAsEntry() { return { isDirectory: true }; }, getAsFile() { throw Error('must not read directories'); } }, { kind: 'string', getAsFile() { throw Error('must not read links'); } } ] };
+  const transfer = { types: ['Files'], items: [
+    item(file), item(nonvideo), item(video('._clip.mp4')), item(video('.private.mov')),
+    { kind: 'file', webkitGetAsEntry() { return { isDirectory: true }; }, getAsFile() { throw Error('must not read directories'); } },
+    { kind: 'string', getAsFile() { throw Error('must not read links'); } },
+  ] };
   const pending = c.handleVideoDrop({ dataTransfer: transfer, preventDefault() { prevented++; } });
   accessible = false; transfer.items.length = 0;
-  assert.equal(gets, 2); assert.equal(prevented, 1);
+  assert.equal(gets, 4); assert.equal(prevented, 1);
   assert.equal(await pending, true); assert.equal(c.playlist.length, 1); assert.equal(c.playlist[0].file, file);
-  assert.match(f.toasts.find(t => /已加入/.test(t.message)).options.detail, /2/);
+  assert.match(f.toasts.find(t => /已加入/.test(t.message)).options.detail, /已跳过 4 项/);
   const fallback = c.collectDroppedVideoFiles({ files: [file] });
   assert.equal(fallback.files[0], file); assert.equal(fallback.skipped, 0);
 });
